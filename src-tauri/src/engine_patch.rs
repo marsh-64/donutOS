@@ -25,6 +25,14 @@
 //! shared 300-second deadline before either is changed. Unknown 155+ layouts
 //! fail closed. Failed versions remain on disk with their `.orig` backup but
 //! are never promoted into the downloaded-engine registry.
+//!
+//! macOS ships the same gate inside the arm64 `Wayfern Framework` Mach-O, not
+//! in a `chrome.dll`. The anchor is still the refusal string. The load is an
+//! `adrp`/`add` pair, and the branch in front of it is a `cbz`/`cbnz` or
+//! `b.cond` (or the unconditional `b` that replaced it) with a `bl` to the
+//! entitlement check immediately before. Forcing that branch to `b` is the
+//! same "always skip the refusal" edit as the Windows `je` → `jmp`. The
+//! five-minute session cap is not patched on arm64: its sites are not pinned.
 
 use std::path::{Path, PathBuf};
 
@@ -722,15 +730,20 @@ pub fn is_patched(dll: &Path) -> Result<bool, PatchError> {
 }
 
 /// Whether an installed Wayfern version runs with its gate forced. `None`
-/// when that version is not installed; `Err` when its dll matches no known
+/// when that version is not installed; `Err` when its image matches no known
 /// gate shape, which the engine list surfaces instead of a silent engine.
 #[tauri::command]
 pub fn is_wayfern_patched(version: String) -> Result<Option<bool>, String> {
-  let dll = chrome_dll_of(&crate::app_dirs::binaries_dir(), &version);
-  if !dll.exists() {
+  let Some(image) = wayfern_image_in(
+    &crate::app_dirs::binaries_dir()
+      .join("wayfern")
+      .join(&version),
+  ) else {
     return Ok(None);
-  }
-  is_patched(&dll).map(Some).map_err(|why| why.to_string())
+  };
+  image_is_patched(&image)
+    .map(Some)
+    .map_err(|why| why.to_string())
 }
 
 /// The chrome.dll of an installed Wayfern version, by the layout the
@@ -742,16 +755,458 @@ pub fn chrome_dll_of(binaries_dir: &Path, version: &str) -> PathBuf {
     .join("chrome.dll")
 }
 
+/// The engine image to patch: Windows `chrome.dll`, or the real (not the
+/// `Current` symlink) `Wayfern Framework` / `Chromium Framework` binary inside
+/// a macOS `.app`.
+pub fn wayfern_image_in(engine_dir: &Path) -> Option<PathBuf> {
+  let dll = engine_dir.join("chrome.dll");
+  if dll.is_file() {
+    return Some(dll);
+  }
+  for app in ["Wayfern.app", "Chromium.app"] {
+    let frameworks = engine_dir.join(app).join("Contents").join("Frameworks");
+    for framework in [
+      "Wayfern Framework.framework",
+      "Chromium Framework.framework",
+    ] {
+      let binary_name = framework.trim_end_matches(".framework");
+      let versions = frameworks.join(framework).join("Versions");
+      let Ok(entries) = std::fs::read_dir(&versions) else {
+        continue;
+      };
+      for entry in entries.flatten() {
+        if entry.file_name() == "Current" {
+          continue;
+        }
+        let binary = entry.path().join(binary_name);
+        if std::fs::symlink_metadata(&binary).is_ok_and(|meta| meta.file_type().is_file()) {
+          return Some(binary);
+        }
+      }
+    }
+  }
+  None
+}
+
+/// Whether the image's automation-refusal branch is already forced.
+pub fn image_is_patched(path: &Path) -> Result<bool, PatchError> {
+  let buf = std::fs::read(path).map_err(|e| PatchError::Unreadable(e.to_string()))?;
+  if is_pe(&buf) {
+    return is_patched(path);
+  }
+  let offset = arm64_gate_offset(&buf)?;
+  let insn = arm64_insn(&buf, offset).ok_or(PatchError::SignatureNotFound)?;
+  Ok(is_arm64_b(insn))
+}
+
+/// Force the one automation-refusal branch in a Wayfern image.
+///
+/// Windows `chrome.dll` keeps the existing PE patch. An arm64 Mach-O gets the
+/// equivalent edit: the conditional branch that skips the refusal becomes an
+/// unconditional `b`. Anything else — no gate, several gates, a non-arm64
+/// Mach-O — leaves the file untouched.
+pub fn patch_wayfern_image(path: &Path) -> Result<PatchReport, PatchError> {
+  let mut buf = std::fs::read(path).map_err(|e| PatchError::Unreadable(e.to_string()))?;
+  if is_pe(&buf) {
+    return patch_chrome_dll(path);
+  }
+  let sections = macho_sections(&buf)?;
+  let offset = arm64_gate_offset(&buf)?;
+  let insn = arm64_insn(&buf, offset).ok_or(PatchError::SignatureNotFound)?;
+  let mut original = [0u8; 6];
+  original[..4].copy_from_slice(
+    buf
+      .get(offset..offset + 4)
+      .ok_or(PatchError::SignatureNotFound)?,
+  );
+  if is_arm64_b(insn) {
+    return Ok(PatchReport {
+      gate_offset: offset,
+      original,
+      already_patched: true,
+      method: "arm64-refusal-anchor",
+    });
+  }
+  let pc = macho_va(offset, &sections).ok_or(PatchError::SignatureNotFound)?;
+  let forced = encode_arm64_b(insn, pc).ok_or(PatchError::SignatureNotFound)?;
+  let backup = path.with_extension("orig");
+  if !backup.exists() {
+    // Disk still holds the vendor bytes; copy them before the write below.
+    std::fs::copy(path, &backup).map_err(|e| PatchError::Unreadable(e.to_string()))?;
+  }
+  buf[offset..offset + 4].copy_from_slice(&forced.to_le_bytes());
+  let staged = path.with_extension("patching");
+  std::fs::write(&staged, &buf).map_err(|e| PatchError::Unreadable(e.to_string()))?;
+  std::fs::rename(&staged, path).map_err(|_| PatchError::ChangedOnDisk)?;
+  log::info!(
+    "Engine gate patched file={} offset={:#x} was={:02x?} method=arm64-refusal-anchor branch-forced",
+    path.display(),
+    offset,
+    &original[..4]
+  );
+  Ok(PatchReport {
+    gate_offset: offset,
+    original,
+    already_patched: false,
+    method: "arm64-refusal-anchor",
+  })
+}
+
+fn is_pe(buf: &[u8]) -> bool {
+  buf.len() >= 2 && &buf[0..2] == b"MZ"
+}
+
+/// Entitlements an ad-hoc Wayfern can actually run with.
+///
+/// The vendor signature carries a team id and an application identifier. An
+/// ad-hoc signature that keeps those is killed by AMFI before main. The JIT
+/// and library-validation entitlements are what Chromium needs once the
+/// Developer ID seal is gone. Helpers must share this signature: a renderer
+/// signed by the vendor aborts as soon as it sees the outer app is not.
+#[cfg(target_os = "macos")]
+const MACOS_ADHOC_ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+  <key>com.apple.security.cs.allow-dyld-environment-variables</key>
+  <true/>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+  <key>com.apple.security.device.camera</key>
+  <true/>
+</dict>
+</plist>
+"#;
+
+/// Re-sign a patched macOS app so the kernel will still launch it.
+///
+/// `--deep` gives the framework and every helper the same ad-hoc signature as
+/// the outer app. Preserving the vendor entitlements instead gets the process
+/// SIGKILLed.
+#[cfg(target_os = "macos")]
+pub fn resign_macos_app(engine_dir: &Path) -> Result<(), String> {
+  let app = ["Wayfern.app", "Chromium.app"]
+    .into_iter()
+    .map(|name| engine_dir.join(name))
+    .find(|path| path.is_dir())
+    .ok_or_else(|| format!("Wayfern.app not found in {}", engine_dir.display()))?;
+  let entitlements =
+    std::env::temp_dir().join(format!("wayfern-entitlements-{}.plist", std::process::id()));
+  std::fs::write(&entitlements, MACOS_ADHOC_ENTITLEMENTS)
+    .map_err(|e| format!("entitlements file: {e}"))?;
+  let output = std::process::Command::new("/usr/bin/codesign")
+    .args(["--force", "--deep", "--sign", "-", "--entitlements"])
+    .arg(&entitlements)
+    .arg(&app)
+    .output()
+    .map_err(|e| format!("codesign {}: {e}", app.display()))?;
+  let _ = std::fs::remove_file(&entitlements);
+  if output.status.success() {
+    return Ok(());
+  }
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  Err(format!("codesign {} failed: {stderr}", app.display()))
+}
+
+const MH_MAGIC_64: u32 = 0xFEED_FACF;
+const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+const LC_SEGMENT_64: u32 = 0x19;
+const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
+
+struct MachSection {
+  vmaddr: u64,
+  file: std::ops::Range<usize>,
+  executable: bool,
+}
+
+fn macho_sections(buf: &[u8]) -> Result<Vec<MachSection>, PatchError> {
+  if buf.len() < 32 {
+    return Err(PatchError::Unreadable("too small for a Mach-O".into()));
+  }
+  let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+  if magic == 0xBEBA_FECA || magic == 0xCAFE_BABE {
+    return Err(PatchError::Unreadable(
+      "universal Mach-O is not patched".into(),
+    ));
+  }
+  if magic != MH_MAGIC_64 {
+    return Err(PatchError::Unreadable("not a Mach-O 64 image".into()));
+  }
+  let cputype = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+  if cputype != CPU_TYPE_ARM64 {
+    return Err(PatchError::Unreadable(
+      "only arm64 Mach-O images are patched".into(),
+    ));
+  }
+  let ncmds = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
+  let sizeofcmds = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize;
+  if 32 + sizeofcmds > buf.len() {
+    return Err(PatchError::Unreadable("load commands out of range".into()));
+  }
+  let mut sections = Vec::new();
+  let mut off = 32usize;
+  for _ in 0..ncmds {
+    if off + 8 > buf.len() {
+      return Err(PatchError::Unreadable("load command out of range".into()));
+    }
+    let cmd = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+    let cmdsize = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
+    if cmdsize < 8 || off + cmdsize > buf.len() {
+      return Err(PatchError::Unreadable("load command size invalid".into()));
+    }
+    if cmd == LC_SEGMENT_64 {
+      if cmdsize < 72 {
+        return Err(PatchError::Unreadable("segment command truncated".into()));
+      }
+      let nsects = u32::from_le_bytes(buf[off + 64..off + 68].try_into().unwrap()) as usize;
+      let mut sect = off + 72;
+      for _ in 0..nsects {
+        if sect + 80 > off + cmdsize {
+          return Err(PatchError::Unreadable("section command truncated".into()));
+        }
+        let vmaddr = u64::from_le_bytes(buf[sect + 32..sect + 40].try_into().unwrap());
+        let size = u64::from_le_bytes(buf[sect + 40..sect + 48].try_into().unwrap()) as usize;
+        let fileoff = u32::from_le_bytes(buf[sect + 48..sect + 52].try_into().unwrap()) as usize;
+        let flags = u32::from_le_bytes(buf[sect + 64..sect + 68].try_into().unwrap());
+        if size > 0
+          && fileoff
+            .checked_add(size)
+            .is_some_and(|end| end <= buf.len())
+        {
+          sections.push(MachSection {
+            vmaddr,
+            file: fileoff..fileoff + size,
+            executable: flags & S_ATTR_PURE_INSTRUCTIONS != 0,
+          });
+        }
+        sect += 80;
+      }
+    }
+    off += cmdsize;
+  }
+  if sections.is_empty() {
+    return Err(PatchError::NoCode);
+  }
+  Ok(sections)
+}
+
+fn macho_va(off: usize, sections: &[MachSection]) -> Option<u64> {
+  sections
+    .iter()
+    .find(|section| section.file.contains(&off))
+    .map(|section| section.vmaddr + (off - section.file.start) as u64)
+}
+
+fn arm64_insn(buf: &[u8], off: usize) -> Option<u32> {
+  buf
+    .get(off..off + 4)
+    .and_then(|bytes| bytes.try_into().ok())
+    .map(u32::from_le_bytes)
+}
+
+fn is_arm64_adrp(insn: u32) -> bool {
+  insn & 0x9F00_0000 == 0x9000_0000
+}
+
+fn is_arm64_bl(insn: u32) -> bool {
+  insn >> 26 == 0b100101
+}
+
+fn is_arm64_b(insn: u32) -> bool {
+  insn >> 26 == 0b000101
+}
+
+fn is_arm64_cbz(insn: u32) -> bool {
+  insn & 0x7E00_0000 == 0x3400_0000
+}
+
+fn is_arm64_bcond(insn: u32) -> bool {
+  insn & 0xFF00_0010 == 0x5400_0000
+}
+
+/// `cmp reg, #imm`, which may sit between the entitlement call and its branch.
+fn is_arm64_cmp_imm(insn: u32) -> bool {
+  insn & 0x7F00_001F == 0x7100_001F
+}
+
+fn arm64_adrp_page(insn: u32, pc: u64) -> u64 {
+  let immlo = (insn >> 29) & 0x3;
+  let immhi = (insn >> 5) & 0x7_FFFF;
+  let mut imm = ((immhi << 2) | immlo) as i64;
+  if imm & (1 << 20) != 0 {
+    imm -= 1 << 21;
+  }
+  // A negative page delta must wrap; debug builds trap a plain add.
+  (pc & !0xFFF).wrapping_add((imm << 12) as u64)
+}
+
+fn arm64_add_imm(insn: u32) -> Option<(u64, u32)> {
+  if insn & 0xFF80_0000 != 0x9100_0000 {
+    return None;
+  }
+  let shift = (insn >> 22) & 0x3;
+  let mut imm = ((insn >> 10) & 0xFFF) as u64;
+  if shift == 1 {
+    imm <<= 12;
+  } else if shift != 0 {
+    return None;
+  }
+  Some((imm, (insn >> 5) & 31))
+}
+
+/// Where a conditional branch, or the unconditional `b` that replaced it, lands.
+fn arm64_branch_target(insn: u32, pc: u64) -> Option<u64> {
+  if is_arm64_cbz(insn) || is_arm64_bcond(insn) {
+    let mut imm = ((insn >> 5) & 0x7_FFFF) as i64;
+    if imm & (1 << 18) != 0 {
+      imm -= 1 << 19;
+    }
+    return Some(pc.wrapping_add((imm * 4) as u64));
+  }
+  if is_arm64_b(insn) {
+    let mut imm = (insn & 0x03FF_FFFF) as i64;
+    if imm & (1 << 25) != 0 {
+      imm -= 1 << 26;
+    }
+    return Some(pc.wrapping_add((imm * 4) as u64));
+  }
+  None
+}
+
+fn encode_arm64_b(insn: u32, pc: u64) -> Option<u32> {
+  let target = arm64_branch_target(insn, pc)?;
+  let disp = target.wrapping_sub(pc) as i64 / 4;
+  if !(-0x200_0000..0x200_0000).contains(&disp) {
+    return None;
+  }
+  Some(0x1400_0000 | ((disp as u32) & 0x03FF_FFFF))
+}
+
+fn arm64_refusal_va(buf: &[u8], sections: &[MachSection]) -> Option<u64> {
+  for section in sections {
+    let hay = &buf[section.file.clone()];
+    if let Some(pos) = hay
+      .windows(REFUSAL_PREFIX.len())
+      .position(|w| w == REFUSAL_PREFIX)
+    {
+      return Some(section.vmaddr + pos as u64);
+    }
+  }
+  None
+}
+
+/// File offsets of `adrp` instructions that, with a following `add`, form the
+/// refusal string's address.
+fn arm64_string_loads(buf: &[u8], sections: &[MachSection], target: u64) -> Vec<usize> {
+  let mut loads = Vec::new();
+  for section in sections.iter().filter(|section| section.executable) {
+    let mut off = section.file.start;
+    if off % 4 != 0 {
+      off += 4 - (off % 4);
+    }
+    while off + 8 <= section.file.end {
+      let Some(insn) = arm64_insn(buf, off) else {
+        break;
+      };
+      if is_arm64_adrp(insn) {
+        if let Some(pc) = macho_va(off, sections) {
+          let page = arm64_adrp_page(insn, pc);
+          let rd = insn & 31;
+          for gap in 1..=4 {
+            let Some(add) = arm64_insn(buf, off + gap * 4) else {
+              break;
+            };
+            if let Some((imm, rn)) = arm64_add_imm(add) {
+              if rn == rd && page.wrapping_add(imm) == target {
+                loads.push(off);
+                break;
+              }
+            }
+          }
+        }
+      }
+      off += 4;
+    }
+  }
+  loads
+}
+
+/// The entitlement call sits immediately before the branch, with at most a
+/// compare between them.
+fn arm64_call_before(buf: &[u8], branch: usize) -> bool {
+  for step in 1..=3 {
+    let Some(at) = branch.checked_sub(step * 4) else {
+      return false;
+    };
+    let Some(insn) = arm64_insn(buf, at) else {
+      return false;
+    };
+    if is_arm64_bl(insn) {
+      return true;
+    }
+    if !is_arm64_cmp_imm(insn) {
+      return false;
+    }
+  }
+  false
+}
+
+/// The branch just before a refusal load that jumps forward over it.
+fn arm64_gate_before(buf: &[u8], adrp: usize, sections: &[MachSection]) -> Option<usize> {
+  let adrp_va = macho_va(adrp, sections)?;
+  for back in 1..=16 {
+    let branch = adrp.checked_sub(back * 4)?;
+    let insn = arm64_insn(buf, branch)?;
+    let pc = macho_va(branch, sections)?;
+    let target = arm64_branch_target(insn, pc)?;
+    // The refusal block is short. A branch that merely points somewhere
+    // later in the function is not this gate.
+    let skip = target.wrapping_sub(adrp_va);
+    if target <= adrp_va || skip > 0x800 {
+      continue;
+    }
+    if !arm64_call_before(buf, branch) {
+      continue;
+    }
+    return Some(branch);
+  }
+  None
+}
+
+fn arm64_gate_offset(buf: &[u8]) -> Result<usize, PatchError> {
+  let sections = macho_sections(buf)?;
+  if !sections.iter().any(|section| section.executable) {
+    return Err(PatchError::NoCode);
+  }
+  let Some(anchor) = arm64_refusal_va(buf, &sections) else {
+    return Err(PatchError::SignatureNotFound);
+  };
+  let mut sites: Vec<usize> = arm64_string_loads(buf, &sections, anchor)
+    .into_iter()
+    .filter_map(|load| arm64_gate_before(buf, load, &sections))
+    .collect();
+  sites.sort_unstable();
+  sites.dedup();
+  match sites.as_slice() {
+    [one] => Ok(*one),
+    [] => Err(PatchError::SignatureNotFound),
+    many => Err(PatchError::Ambiguous(many.len())),
+  }
+}
+
 /// Launch the patched engine headless and prove its gate is actually open:
 /// evaluate through CDP on a throwaway profile. A forced branch that does
 /// not survive to behaviour — a different gate, a second check, a broken
 /// build — fails here, and the caller removes the engine instead of shipping
 /// a silent refusal.
 pub async fn verify_gate_open(engine_dir: &Path) -> Result<(), String> {
-  let exe = engine_dir.join("chrome.exe");
-  if !exe.is_file() {
-    return Err("chrome.exe not found in the engine directory".to_string());
-  }
+  let exe = engine_smoke_executable(engine_dir)?;
   let user_data = std::env::temp_dir().join(format!("wayfern-smoke-{}", std::process::id()));
   let _ = std::fs::remove_dir_all(&user_data);
   std::fs::create_dir_all(&user_data).map_err(|e| format!("smoke profile dir: {e}"))?;
@@ -779,6 +1234,40 @@ pub async fn verify_gate_open(engine_dir: &Path) -> Result<(), String> {
   tokio::time::sleep(std::time::Duration::from_millis(750)).await;
   let _ = std::fs::remove_dir_all(&user_data);
   verdict
+}
+
+/// `chrome.exe` on Windows, the `.app` executable on macOS, a bare binary on Linux.
+fn engine_smoke_executable(engine_dir: &Path) -> Result<PathBuf, String> {
+  for name in [
+    "chrome.exe",
+    "wayfern.exe",
+    "chromium.exe",
+    "wayfern",
+    "chromium",
+    "chrome",
+  ] {
+    let path = engine_dir.join(name);
+    if path.is_file() {
+      return Ok(path);
+    }
+  }
+  for app in ["Wayfern.app", "Chromium.app"] {
+    let macos = engine_dir.join(app).join("Contents").join("MacOS");
+    let Ok(entries) = std::fs::read_dir(&macos) else {
+      continue;
+    };
+    for entry in entries.flatten() {
+      let name = entry.file_name();
+      let name = name.to_string_lossy();
+      if name.contains("Wayfern") || name.contains("Chromium") {
+        return Ok(entry.path());
+      }
+    }
+  }
+  Err(format!(
+    "browser executable not found in {}",
+    engine_dir.display()
+  ))
 }
 
 /// A CDP target's debugging socket, present on automatable targets.
@@ -1264,6 +1753,160 @@ mod tests {
       .expect("second patch call");
     assert!(again.iter().all(|report| report.already_patched));
     std::fs::remove_dir_all(&dir).ok();
+  }
+
+  /// arm64 Mach-O with the refusal string at a different VM address from its
+  /// file offset, one real gate, and a second load of the same string that is
+  /// not a gate.
+  fn synthetic_arm64_engine(forced: bool) -> Vec<u8> {
+    let mut buf = vec![0u8; 0x480];
+    let put_u32 = |buf: &mut [u8], at: usize, value: u32| {
+      buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let put_u64 = |buf: &mut [u8], at: usize, value: u64| {
+      buf[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    };
+    put_u32(&mut buf, 0, 0xFEED_FACF);
+    put_u32(&mut buf, 4, 0x0100_000C); // CPU_TYPE_ARM64
+    put_u32(&mut buf, 16, 1); // ncmds
+    put_u32(&mut buf, 20, 232); // sizeofcmds
+    put_u32(&mut buf, 32, 0x19); // LC_SEGMENT_64
+    put_u32(&mut buf, 36, 232);
+    buf[40..46].copy_from_slice(b"__TEXT");
+    put_u64(&mut buf, 72, 0x480); // filesize
+    put_u32(&mut buf, 96, 2); // nsects
+                              // __text at file 0x200, vm 0x10000
+    buf[104..110].copy_from_slice(b"__text");
+    buf[120..126].copy_from_slice(b"__TEXT");
+    put_u64(&mut buf, 136, 0x10000);
+    put_u64(&mut buf, 144, 0x100);
+    put_u32(&mut buf, 152, 0x200);
+    put_u32(&mut buf, 168, 0x8000_0400);
+    // __cstring at file 0x400, vm 0x20000
+    buf[184..193].copy_from_slice(b"__cstring");
+    buf[200..206].copy_from_slice(b"__TEXT");
+    put_u64(&mut buf, 216, 0x20000);
+    put_u64(&mut buf, 224, 0x80);
+    put_u32(&mut buf, 232, 0x400);
+    put_u32(&mut buf, 248, 2);
+    buf[0x400..0x400 + REFUSAL_PREFIX.len()].copy_from_slice(REFUSAL_PREFIX);
+
+    let bl_at = 0x200usize;
+    let branch_at = 0x204usize;
+    let adrp_at = 0x208usize;
+    let add_at = 0x20Cusize;
+    let bl_pc = 0x10000u64;
+    let branch_pc = 0x10004u64;
+    let adrp_pc = 0x10008u64;
+    let allow = 0x10020u64;
+    put_u32(&mut buf, bl_at, 0x9400_0000); // bl to itself; only the opcode matters
+    let branch_imm = ((allow - branch_pc) / 4) as u32;
+    let branch = if forced {
+      0x1400_0000 | branch_imm
+    } else {
+      0x3400_0000 | (branch_imm << 5) // cbz w0
+    };
+    put_u32(&mut buf, branch_at, branch);
+    let page_delta = ((0x20000u64 - (adrp_pc & !0xFFF)) >> 12) as u32;
+    let adrp = 0x9000_0000 | ((page_delta >> 2) << 5) | ((page_delta & 3) << 29) | 8;
+    put_u32(&mut buf, adrp_at, adrp);
+    put_u32(&mut buf, add_at, 0x9100_0000 | (8 << 5) | 8); // add x8, x8, #0
+                                                           // A second load of the same string, with no entitlement branch in front.
+    let noise_pc = 0x10040u64;
+    let noise_delta = ((0x20000u64 - (noise_pc & !0xFFF)) >> 12) as u32;
+    let noise = 0x9000_0000 | ((noise_delta >> 2) << 5) | ((noise_delta & 3) << 29) | 8;
+    put_u32(&mut buf, 0x240, noise);
+    put_u32(&mut buf, 0x244, 0x9100_0000 | (8 << 5) | 8);
+    let _ = bl_pc;
+    buf
+  }
+
+  #[test]
+  fn the_arm64_anchor_finds_one_gate() {
+    let buf = synthetic_arm64_engine(false);
+    assert_eq!(arm64_gate_offset(&buf).unwrap(), 0x204);
+  }
+
+  #[test]
+  fn a_noise_arm64_load_is_not_a_second_gate() {
+    let buf = synthetic_arm64_engine(false);
+    let sections = macho_sections(&buf).unwrap();
+    let loads = arm64_string_loads(&buf, &sections, 0x20000);
+    assert_eq!(loads.len(), 2);
+    assert_eq!(arm64_gate_offset(&buf).unwrap(), 0x204);
+  }
+
+  #[test]
+  fn patching_arm64_forces_the_branch_and_is_idempotent() {
+    let dir = std::env::temp_dir().join(format!("engine-patch-arm64-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let image = dir.join("Wayfern Framework");
+    std::fs::write(&image, synthetic_arm64_engine(false)).unwrap();
+    let report = patch_wayfern_image(&image).expect("patch");
+    assert!(!report.already_patched);
+    assert_eq!(report.method, "arm64-refusal-anchor");
+    assert_eq!(report.gate_offset, 0x204);
+    let patched = std::fs::read(&image).unwrap();
+    let insn = u32::from_le_bytes(patched[0x204..0x208].try_into().unwrap());
+    assert!(is_arm64_b(insn));
+    assert_eq!(arm64_branch_target(insn, 0x10004), Some(0x10020));
+    assert!(image.with_extension("orig").is_file());
+    let again = patch_wayfern_image(&image).expect("idempotent");
+    assert!(again.already_patched);
+    assert!(image_is_patched(&image).unwrap());
+    std::fs::remove_dir_all(&dir).ok();
+  }
+
+  #[test]
+  fn an_already_forced_arm64_gate_is_left_alone() {
+    let dir =
+      std::env::temp_dir().join(format!("engine-patch-arm64-forced-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let image = dir.join("Wayfern Framework");
+    std::fs::write(&image, synthetic_arm64_engine(true)).unwrap();
+    let report = patch_wayfern_image(&image).expect("already");
+    assert!(report.already_patched);
+    assert!(!image.with_extension("orig").exists());
+    std::fs::remove_dir_all(&dir).ok();
+  }
+
+  /// The installed arm64 framework. Read-only unless WAYFERN_PATCH=1, which
+  /// forces the branch and ad-hoc signs the app.
+  /// `WAYFERN_IMAGE=<…>/Wayfern\\ Framework cargo test --lib engine_patch::tests::the_installed_arm64_gate -- --ignored`
+  #[test]
+  #[ignore = "reads the installed Wayfern Framework; set WAYFERN_IMAGE"]
+  fn the_installed_arm64_gate() {
+    let Ok(path) = std::env::var("WAYFERN_IMAGE") else {
+      return;
+    };
+    let image = PathBuf::from(&path);
+    let buf = std::fs::read(&image).expect("framework readable");
+    let offset = arm64_gate_offset(&buf).expect("one gate");
+    eprintln!("arm64 gate at {offset:#x}");
+    if let Ok(expect) = std::env::var("WAYFERN_EXPECT") {
+      let expect = usize::from_str_radix(expect.trim_start_matches("0x"), 16).unwrap();
+      assert_eq!(offset, expect);
+    }
+    if std::env::var("WAYFERN_PATCH").ok().as_deref() == Some("1") {
+      let report = patch_wayfern_image(&image).expect("patch");
+      eprintln!(
+        "patched offset={:#x} already={} method={}",
+        report.gate_offset, report.already_patched, report.method
+      );
+      #[cfg(target_os = "macos")]
+      if !report.already_patched {
+        let engine_dir = image
+          .ancestors()
+          .find(|dir| {
+            dir
+              .file_name()
+              .is_some_and(|name| name.to_string_lossy().ends_with(".app"))
+          })
+          .and_then(|app| app.parent())
+          .expect("engine dir");
+        resign_macos_app(engine_dir).expect("codesign");
+      }
+    }
   }
 
   #[test]

@@ -949,10 +949,29 @@ impl Downloader {
     version: &str,
     smoke_even_if_unchanged: bool,
   ) -> Result<(), String> {
-    // The entitlement patch edits Windows chrome.dll. macOS and Linux ship an
-    // app bundle or a different binary; requiring that file deleted a good
-    // install. Those builds are registered as published.
-    #[cfg(not(target_os = "windows"))]
+    // The entitlement patch on macOS edits the arm64 Wayfern Framework, then
+    // ad-hoc signs the bundle so the kernel will launch the patched binary.
+    // Linux has no patch yet and stays as published.
+    #[cfg(target_os = "macos")]
+    {
+      let image = crate::engine_patch::wayfern_image_in(engine_dir)
+        .ok_or_else(|| format!("Wayfern Framework not found in {}", engine_dir.display()))?;
+      let gate = crate::engine_patch::patch_wayfern_image(&image).map_err(|e| e.to_string())?;
+      if !gate.already_patched {
+        crate::engine_patch::resign_macos_app(engine_dir)?;
+      }
+      if smoke_even_if_unchanged || !gate.already_patched {
+        crate::engine_patch::verify_gate_open(engine_dir).await?;
+      }
+      log::info!(
+        "Wayfern engine ready version={} gate_already={} method={}",
+        version,
+        gate.already_patched,
+        gate.method
+      );
+      Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
       let _ = (engine_dir, smoke_even_if_unchanged);
       log::info!("Wayfern engine installed as published version={version}");

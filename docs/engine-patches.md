@@ -132,6 +132,11 @@ starting point for a new anchor; the patcher never patches blind.
 
 ## Engine policy (free build)
 
+- **macOS arm64.** The same refusal anchor is applied to `Wayfern Framework`
+  inside the `.app` (`adrp`/`add` of the refusal string, `bl` plus `cbz` /
+  `b.cond` in front of it, forced to `b`). After a byte change the framework
+  and the app are ad-hoc signed so launch still works. The 155 session-cap
+  sites are Windows-only; arm64 does not patch that cap.
 - **Wayfern (antidetect, primary): pinned, update on demand only.** No
   periodic auto-update: every new version must pass the patch ladder (anchor →
   uniqueness → force → smoke), so an update is a deliberate act (download
